@@ -7,6 +7,8 @@ namespace BuiltNorth\CLI\Tests\Commands;
 use BuiltNorth\CLI\Commands\SetupBnProjectCommand;
 use BuiltNorth\CLI\Tests\Support\CliTestCase;
 use BuiltNorth\CLI\Tests\Support\TempDirectory;
+use WP_CLI\ExitException;
+use WP_CLI\ProcessRun;
 
 final class SetupBnProjectCommandTest extends CliTestCase
 {
@@ -76,7 +78,6 @@ final class SetupBnProjectCommandTest extends CliTestCase
 			'username'          => 'boss',
 			'password'          => 'secret',
 			'email'             => 'boss@example.com',
-			'url'               => 'https://my-project.lndo.site',
 			'skip_content'      => false,
 			'skip_media'        => false,
 		], $config);
@@ -92,7 +93,6 @@ final class SetupBnProjectCommandTest extends CliTestCase
 		$this->assertSame([
 			'sitename_original' => 'Acme',
 			'sitename'          => 'acme',
-			'url'               => 'https://acme.lndo.site',
 			'skip_content'      => false,
 			'skip_media'        => false,
 		], $config);
@@ -122,11 +122,11 @@ final class SetupBnProjectCommandTest extends CliTestCase
 		]);
 
 		$this->assertSame(
-			"lando wp option update 'kitaris_site_policies' '{\"privacy_page\":\"12\",\"note\":\"It'\\''s {{x}}\"}' --format=json",
+			"camp wp option update 'kitaris_site_policies' '{\"privacy_page\":\"12\",\"note\":\"It'\\''s {{x}}\"}' --format=json",
 			$commands['kitaris_site_policies']
 		);
-		$this->assertSame("lando wp option update 'default_comment_status' '\"closed\"' --format=json", $commands['default_comment_status']);
-		$this->assertSame("lando wp option update 'posts_per_page' '10' --format=json", $commands['posts_per_page']);
+		$this->assertSame("camp wp option update 'default_comment_status' '\"closed\"' --format=json", $commands['default_comment_status']);
+		$this->assertSame("camp wp option update 'posts_per_page' '10' --format=json", $commands['posts_per_page']);
 	}
 
 	/**
@@ -248,28 +248,28 @@ final class SetupBnProjectCommandTest extends CliTestCase
 	// get_project_name / create_project_theme
 	// ---------------------------------------------------------------------
 
-	public function test_get_project_name_reads_lando_name(): void
+	public function test_get_project_name_reads_the_compose_name(): void
 	{
-		file_put_contents($this->tmp->path('.lando.yml'), "name: client-site\nrecipe: wordpress\n");
+		file_put_contents($this->tmp->path('compose.yaml'), "name: client-site\nservices:\n");
 
 		$this->assertSame('client-site', $this->in_tmp(fn () => $this->invoke($this->command, 'get_project_name')));
 	}
 
 	public function test_get_project_name_ignores_a_trailing_comment(): void
 	{
-		file_put_contents($this->tmp->path('.lando.yml'), "name: client-site # Name must be unique for each app!\nrecipe: wordpress\n");
+		file_put_contents($this->tmp->path('compose.yaml'), "name: client-site # camp site name\nservices:\n");
 
 		$this->assertSame('client-site', $this->in_tmp(fn () => $this->invoke($this->command, 'get_project_name')));
 	}
 
-	public function test_get_project_name_defaults_without_lando_file(): void
+	public function test_get_project_name_defaults_without_compose_file(): void
 	{
 		$this->assertSame('custom-theme', $this->in_tmp(fn () => $this->invoke($this->command, 'get_project_name')));
 	}
 
 	public function test_create_project_theme_never_overwrites_an_existing_theme(): void
 	{
-		file_put_contents($this->tmp->path('.lando.yml'), "name: client-site\n");
+		file_put_contents($this->tmp->path('compose.yaml'), "name: client-site\n");
 		mkdir($this->tmp->path('wp-content/themes/client-site'), 0755, true);
 		file_put_contents($this->tmp->path('wp-content/themes/client-site/style.css'), 'keep');
 
@@ -282,6 +282,53 @@ final class SetupBnProjectCommandTest extends CliTestCase
 		}
 	}
 
+	// ---------------------------------------------------------------------
+	// start_site
+	// ---------------------------------------------------------------------
+
+	/**
+	 * Without compose.yaml the site is new: camp creates it under the escaped
+	 * site name, and the "created" flag lets setup replace camp's blank install
+	 * without asking.
+	 */
+	public function test_start_site_creates_a_new_site_when_there_is_no_compose_file(): void
+	{
+		$command = $this->command_with_exit_code(0);
+
+		$created = $this->in_tmp(fn () => $this->invoke($command, 'start_site', [['sitename' => "it's"]]));
+
+		$this->assertTrue($created);
+		$this->assertSame(["camp new 'it'\\''s' --source ."], $command->commands);
+	}
+
+	/**
+	 * With compose.yaml the site already exists: only `camp up`, and "created"
+	 * stays false so an installed site's database is never reset unasked.
+	 */
+	public function test_start_site_only_starts_an_existing_site(): void
+	{
+		file_put_contents($this->tmp->path('compose.yaml'), "name: client-site\n");
+		$command = $this->command_with_exit_code(0);
+
+		$created = $this->in_tmp(fn () => $this->invoke($command, 'start_site', [['sitename' => 'client-site']]));
+
+		$this->assertFalse($created);
+		$this->assertSame(['camp up'], $command->commands);
+	}
+
+	public function test_start_site_stops_setup_when_camp_fails(): void
+	{
+		$command = $this->command_with_exit_code(1);
+
+		$this->expectException(ExitException::class);
+
+		try {
+			$this->in_tmp(fn () => $this->invoke($command, 'start_site', [['sitename' => 'acme']]));
+		} finally {
+			$this->assertStringContainsString("The site didn't start", $this->logger->stderr);
+		}
+	}
+
 	public function test_generate_auth_file_keeps_an_existing_file(): void
 	{
 		file_put_contents($this->tmp->path('auth.json'), '{"keep":true}');
@@ -291,23 +338,7 @@ final class SetupBnProjectCommandTest extends CliTestCase
 		$this->assertSame('{"keep":true}', file_get_contents($this->tmp->path('auth.json')));
 	}
 
-	public function test_generate_salts_replaces_placeholders_only(): void
-	{
-		$env = $this->tmp->path('.env');
-		file_put_contents($env, "WP_ENV=development\nAUTH_KEY=generate\nNONCE_SALT=generate\nSAMPLE_API='abc'\nSIRATIK_SECRET_CIPHER_KEY=generate\n");
-
-		$this->invoke($this->command, 'generate_salts', [$env]);
-
-		$lines = file($env, FILE_IGNORE_NEW_LINES);
-		$this->assertSame('WP_ENV=development', $lines[0]);
-		$this->assertMatchesRegularExpression('/^AUTH_KEY=[0-9a-f]{64}$/', $lines[1]);
-		$this->assertMatchesRegularExpression('/^NONCE_SALT=[0-9a-f]{64}$/', $lines[2]);
-		$this->assertNotSame($lines[1], 'AUTH_KEY=' . substr($lines[2], 11));
-		$this->assertSame("SAMPLE_API='abc'", $lines[3]);
-		$this->assertMatchesRegularExpression('/^SIRATIK_SECRET_CIPHER_KEY=[0-9a-f]{64}$/', $lines[4]);
-	}
-
-	public function test_project_relative_path_for_lando_commands(): void
+	public function test_project_relative_path_for_camp_commands(): void
 	{
 		$relative = $this->in_tmp(fn () => $this->invoke($this->command, 'project_relative_path', [$this->tmp->path('setup/data/content/content.xml')]));
 
@@ -347,6 +378,29 @@ final class SetupBnProjectCommandTest extends CliTestCase
 	{
 		$this->assertSame('compass', $this->invoke($this->command, 'theme_slug_from_show_path', ["builtnorth/compass /app/wp-content/themes/compass\n"]));
 		$this->assertNull($this->invoke($this->command, 'theme_slug_from_show_path', ["kitaris/seo /app/wp-content/plugins/kitaris-seo\n"]));
+	}
+
+	/**
+	 * The command with exec() replaced: it records each shell command instead
+	 * of running it and answers with the given exit code.
+	 */
+	private function command_with_exit_code(int $code): SetupBnProjectCommand
+	{
+		return new class ($code) extends SetupBnProjectCommand {
+			/** @var list<string> */
+			public array $commands = [];
+
+			public function __construct(private int $code)
+			{
+			}
+
+			protected function exec($command, $exit_on_error = true)
+			{
+				$this->commands[] = $command;
+
+				return new ProcessRun(['stdout' => '', 'stderr' => 'camp: failed', 'return_code' => $this->code]);
+			}
+		};
 	}
 
 	/**

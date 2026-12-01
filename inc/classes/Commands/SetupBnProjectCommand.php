@@ -135,21 +135,22 @@ class SetupBnProjectCommand extends BaseCommand {
         // Collect project information
         $config = $this->collect_setup_info($assoc_args);
         
-        // Generate configuration files
-        $this->generate_env_file($config);
-        $this->generate_lando_file($config);
+        // auth.json first: the site's camp post-up hook needs it to install the
+        // Composer plugin for the private Kitaris releases.
         $this->generate_auth_file();
-        
-        // Start Lando
-        WP_CLI::line('Starting Lando environment...');
-        $this->start_lando();
-        
+
+        // Start the site on camp (writes compose.yaml and .env on a new site)
+        WP_CLI::line('Starting the site (camp)...');
+        $created = $this->start_site($config);
+        $config['url'] = $this->site_url();
+
         // Install dependencies
         $this->install_dependencies();
-        
-        // Install WordPress unless skipped
+
+        // Install WordPress unless skipped. On a site camp just created, its blank
+        // install is replaced without asking.
         if (empty($assoc_args['skip-wordpress'])) {
-            $this->install_wordpress($config, $reset_confirmed || !empty($assoc_args['yes']));
+            $this->install_wordpress($config, $created || $reset_confirmed || !empty($assoc_args['yes']));
         }
         
         // Display completion message
@@ -178,9 +179,7 @@ class SetupBnProjectCommand extends BaseCommand {
             });
         }
         
-        // URL
-        $config['url'] = "https://{$config['sitename']}.lndo.site";
-        
+        // The site URL comes from camp's .env once the site is up (site_url()).
         $config['skip_content'] = !empty($assoc_args['skip-content']);
         $config['skip_media']   = !empty($assoc_args['skip-media']);
         
@@ -190,8 +189,8 @@ class SetupBnProjectCommand extends BaseCommand {
     /**
      * Sanitize site name for use in URLs
      *
-     * The result is a hostname label (`{name}.lndo.site`): lowercase ASCII
-     * letters, digits and single hyphens, with no hyphen at either end.
+     * The result is the camp site name and hostname label (`{name}.orb.local`):
+     * lowercase ASCII letters, digits and single hyphens, with no hyphen at either end.
      *
      * @param string $name
      * @return string
@@ -203,60 +202,29 @@ class SetupBnProjectCommand extends BaseCommand {
     }
     
     /**
-     * Generate .env file
-     * 
+     * Start the site on camp. A new site (no compose.yaml yet) goes through
+     * `camp new <name> --source .`: camp writes compose.yaml and .env (address,
+     * database, salts and the keys in .camp/secrets), starts it, runs the post-up
+     * hook, installs Composer packages and a blank WordPress. An existing one
+     * just starts with `camp up`.
+     *
      * @param array $config
+     * @return bool Whether camp created the site just now.
      */
-    private function generate_env_file($config) {
-        WP_CLI::line('Generating .env file...');
-        
-        $this->copy_template(
-            '.env.example',
-            '.env',
-            ['project-name' => $config['sitename']]
-        );
-        
-        $this->generate_salts(getcwd() . '/.env');
-    }
-    
-    /**
-     * Replace "KEY=generate" placeholders (salts, SIRATIK_SECRET_CIPHER_KEY)
-     * with random values.
-     *
-     * 64 hex characters: safe unquoted for both phpdotenv and Docker env files.
-     *
-     * @param string $env_path
-     */
-    private function generate_salts($env_path) {
-        if (!file_exists($env_path)) {
-            return;
+    private function start_site($config) {
+        $created = !file_exists(getcwd() . '/compose.yaml');
+        $command = $created
+            ? 'camp new ' . escapeshellarg($config['sitename']) . ' --source .'
+            : 'camp up';
+        $result = $this->exec($command, false);
+
+        if ($result->return_code !== 0) {
+            WP_CLI::error('The site didn\'t start. Check that camp and Docker (OrbStack) are installed and running: ' . trim((string) $result->stderr));
         }
-        
-        $content = (string) file_get_contents($env_path);
-        $content = (string) preg_replace_callback(
-            '/^((?:AUTH|SECURE_AUTH|LOGGED_IN|NONCE)_(?:KEY|SALT)|SIRATIK_SECRET_CIPHER_KEY)=generate$/m',
-            static fn ($matches) => $matches[1] . '=' . bin2hex(random_bytes(32)),
-            $content
-        );
-        
-        file_put_contents($env_path, $content);
+
+        WP_CLI::success($created ? 'Site created and started (camp)' : 'Site started (camp)');
+        return $created;
     }
-    
-    /**
-     * Generate .lando.yml file
-     * 
-     * @param array $config
-     */
-    private function generate_lando_file($config) {
-        WP_CLI::line('Generating .lando.yml file...');
-        
-        $this->copy_template(
-            '.lando.example.yml',
-            '.lando.yml',
-            ['project-name' => $config['sitename']]
-        );
-    }
-    
     /**
      * Generate auth.json for private Built North packages.
      *
@@ -303,19 +271,6 @@ class SetupBnProjectCommand extends BaseCommand {
     }
     
     /**
-     * Start Lando
-     */
-    private function start_lando() {
-        $result = $this->exec('lando start');
-        
-        if ($result->return_code !== 0) {
-            WP_CLI::error('Failed to start Lando. Please check your Docker and Lando installation.');
-        }
-        
-        WP_CLI::success('Lando started successfully');
-    }
-    
-    /**
      * Install dependencies
      */
     private function install_dependencies() {
@@ -324,7 +279,7 @@ class SetupBnProjectCommand extends BaseCommand {
         // Composer install (WordPress, plugins)
         $progress->tick();
         WP_CLI::line('Installing Composer dependencies...');
-        $this->exec('lando composer install');
+        $this->exec('camp composer install');
 
         // Theme: a shared released theme (--theme), or Compass cloned and renamed
         if ($this->theme_package !== null) {
@@ -336,17 +291,22 @@ class SetupBnProjectCommand extends BaseCommand {
         // Theme & plugin composer
         $progress->tick();
         WP_CLI::line('Installing theme and plugin dependencies...');
-        $result = $this->exec('lando composer-all-install', false);
+        // Every theme and plugin with a composer.json and no vendor/ yet, in the
+        // camp php container.
+        $script = 'for d in wp-content/plugins/*/ wp-content/themes/*/; do'
+            . ' if [ -f "$d/composer.json" ] && [ ! -d "$d/vendor" ]; then'
+            . ' (cd "$d" && composer install --no-interaction --quiet) || exit 1; fi; done';
+        $result = $this->exec('camp shell ' . escapeshellarg($script), false);
         if ($result->return_code !== 0) {
-            WP_CLI::warning('Some theme/plugin dependencies may not have installed. This is normal if composer-all-install is not configured.');
+            WP_CLI::warning('Some theme/plugin dependencies may not have installed. Run `camp composer install` in their folders.');
         }
         
         // NPM install and build
         $progress->tick();
         WP_CLI::line('Installing and building NPM dependencies...');
-        $npm_result = $this->exec('lando npm install', false);
+        $npm_result = $this->exec('npm install', false);
         if ($npm_result->return_code === 0) {
-            $this->exec('lando npm run build', false);
+            $this->exec('npm run build', false);
         } else {
             WP_CLI::warning('NPM install skipped. You may need to run it manually.');
         }
@@ -365,7 +325,7 @@ class SetupBnProjectCommand extends BaseCommand {
         $this->wait_for_database();
         
         // Check if WordPress is already installed
-        $result = $this->exec('lando wp core is-installed', false);
+        $result = $this->exec('camp wp core is-installed', false);
         if ($result->return_code === 0) {
             WP_CLI::warning('WordPress appears to be already installed.');
             WP_CLI::line('');
@@ -380,22 +340,22 @@ class SetupBnProjectCommand extends BaseCommand {
             }
             
             WP_CLI::line('Resetting database...');
-            $reset_result = $this->exec('lando wp db reset --yes');
+            $reset_result = $this->exec('camp wp db reset --yes');
             if ($reset_result->return_code !== 0) {
                 WP_CLI::error('Failed to reset database');
             }
         } else {
             // WordPress not installed, ensure database exists
             WP_CLI::line('Ensuring database exists...');
-            $db_result = $this->exec('lando wp db create', false);
+            $db_result = $this->exec('camp wp db create', false);
             if ($db_result->return_code === 0) {
                 WP_CLI::success('Database created successfully');
             } else {
                 // Check if it's just because database already exists. `wp db
                 // query` uses the mysql client; `wp db check` needs mysqlcheck,
-                // which Lando's PHP 8.4 image ships from MariaDB and which fails
+                // which in some PHP images comes from MariaDB and fails
                 // TLS verification against MySQL's self-signed certificate.
-                $check_result = $this->exec('lando wp db query "SELECT 1"', false);
+                $check_result = $this->exec('camp wp db query "SELECT 1"', false);
                 if ($check_result->return_code === 0) {
                     WP_CLI::line('Database already exists and is accessible');
                 } else {
@@ -409,7 +369,7 @@ class SetupBnProjectCommand extends BaseCommand {
         // Every value is shell-escaped: a "$" or quote in a password or site
         // name would otherwise be expanded or break the command.
         $install_command = sprintf(
-            'lando wp core install --url=%s --title=%s --admin_user=%s --admin_password=%s --admin_email=%s --skip-email',
+            'camp wp core install --url=%s --title=%s --admin_user=%s --admin_password=%s --admin_email=%s --skip-email',
             escapeshellarg($config['url']),
             escapeshellarg($config['sitename_original']),
             escapeshellarg($config['username']),
@@ -424,7 +384,7 @@ class SetupBnProjectCommand extends BaseCommand {
         
         // Verify installation
         WP_CLI::line('Verifying installation...');
-        $verify_result = $this->exec('lando wp core is-installed', false);
+        $verify_result = $this->exec('camp wp core is-installed', false);
         if ($verify_result->return_code === 0) {
             WP_CLI::success('WordPress is installed');
         } else {
@@ -434,7 +394,7 @@ class SetupBnProjectCommand extends BaseCommand {
         // The admin account's public name (author archives, bylines).
         $display_name = self::admin_display_name((string) $config['sitename_original']);
         $this->exec(sprintf(
-            'lando wp user update %s --display_name=%s --nickname=%s',
+            'camp wp user update %s --display_name=%s --nickname=%s',
             escapeshellarg((string) $config['username']),
             escapeshellarg($display_name),
             escapeshellarg($display_name)
@@ -485,7 +445,7 @@ class SetupBnProjectCommand extends BaseCommand {
         }
         
         // Try to check if WordPress is installed via WP-CLI
-        $result = $this->exec('lando wp core is-installed', false);
+        $result = $this->exec('camp wp core is-installed', false);
         return $result->return_code === 0;
     }
     
@@ -498,10 +458,15 @@ class SetupBnProjectCommand extends BaseCommand {
         
         WP_CLI::line('Waiting for database to be ready...');
         
+        // Ask the database directly, as the site's user from .env, in the camp php
+        // container: `wp db query` can fail with "site not installed" until the
+        // install that runs right after this.
+        $ping = <<<'SH'
+MYSQL_PWD="$(sed -n 's/^DB_PASSWORD=//p' .env | tail -n 1 | tr -d "'\"")" mysql -h db -u"$(sed -n 's/^DB_USER=//p' .env | tail -n 1 | tr -d "'\"")" -e "SELECT 1"
+SH;
+
         while ($attempt < $max_attempts) {
-            // Ask MySQL directly: `wp db query` loads WordPress and fails with
-            // "site not installed" until the install that runs right after this.
-            $result = $this->exec('lando mysql -e "SELECT 1"', false);
+            $result = $this->exec('camp shell ' . escapeshellarg($ping), false);
             
             if ($result->return_code === 0) {
                 WP_CLI::success('Database is ready');
@@ -568,7 +533,7 @@ class SetupBnProjectCommand extends BaseCommand {
         // Composer (--theme) or the project theme cloned from Compass
         if (is_dir($themes_dest_dir . '/' . $project_name)) {
             WP_CLI::line("Activating {$project_name} theme...");
-            $activate_result = $this->exec('lando wp theme activate ' . escapeshellarg($project_name), false);
+            $activate_result = $this->exec('camp wp theme activate ' . escapeshellarg($project_name), false);
             
             if ($activate_result->return_code === 0) {
                 WP_CLI::success("Theme {$project_name} activated successfully");
@@ -606,7 +571,7 @@ class SetupBnProjectCommand extends BaseCommand {
         if (!empty($available_themes)) {
             $theme_to_activate = basename($available_themes[0]);
             
-            $activate_result = $this->exec('lando wp theme activate ' . escapeshellarg($theme_to_activate), false);
+            $activate_result = $this->exec('camp wp theme activate ' . escapeshellarg($theme_to_activate), false);
             if ($activate_result->return_code === 0) {
                 WP_CLI::success("Activated theme: {$theme_to_activate}");
             }
@@ -619,7 +584,7 @@ class SetupBnProjectCommand extends BaseCommand {
      * Activate all plugins
      */
     private function activate_plugins() {
-        $plugin_count_result = $this->exec('lando wp plugin list --format=count', false);
+        $plugin_count_result = $this->exec('camp wp plugin list --format=count', false);
         $plugin_count = 0;
         if ($plugin_count_result->return_code === 0 && !empty($plugin_count_result->stdout)) {
             $plugin_count = intval(trim($plugin_count_result->stdout));
@@ -627,7 +592,7 @@ class SetupBnProjectCommand extends BaseCommand {
         
         if ($plugin_count > 0) {
             WP_CLI::line('Activating plugins...');
-            $activate_result = $this->exec('lando wp plugin activate --all', false);
+            $activate_result = $this->exec('camp wp plugin activate --all', false);
             if ($activate_result->return_code !== 0) {
                 WP_CLI::warning('Some plugins may not have activated');
             }
@@ -642,10 +607,10 @@ class SetupBnProjectCommand extends BaseCommand {
     private function configure_settings() {
         WP_CLI::line('Configuring settings...');
         
-        $this->exec('lando wp option update timezone_string "America/New_York"', false);
-        $this->exec('lando wp option update uploads_use_yearmonth_folders "0"', false);
-        $this->exec('lando wp rewrite structure "/%postname%/"', false);
-        $this->exec('lando wp rewrite flush', false);
+        $this->exec('camp wp option update timezone_string "America/New_York"', false);
+        $this->exec('camp wp option update uploads_use_yearmonth_folders "0"', false);
+        $this->exec('camp wp rewrite structure "/%postname%/"', false);
+        $this->exec('camp wp rewrite flush', false);
     }
     
     /**
@@ -673,15 +638,15 @@ class SetupBnProjectCommand extends BaseCommand {
             WP_CLI::line('Found ' . count($content_files) . ' content file(s) to import...');
             
             // Ensure importer is installed
-            $importer_check = $this->exec('lando wp plugin is-installed wordpress-importer', false);
+            $importer_check = $this->exec('camp wp plugin is-installed wordpress-importer', false);
             if ($importer_check->return_code !== 0) {
-                $install_result = $this->exec('lando wp plugin install wordpress-importer --activate', false);
+                $install_result = $this->exec('camp wp plugin install wordpress-importer --activate', false);
                 if ($install_result->return_code !== 0) {
                     WP_CLI::warning('Failed to install importer. Skipping content import');
                     return;
                 }
             } else {
-                $this->exec('lando wp plugin activate wordpress-importer', false);
+                $this->exec('camp wp plugin activate wordpress-importer', false);
             }
             
             // Credit the content to the admin account setup created, not to the
@@ -693,7 +658,7 @@ class SetupBnProjectCommand extends BaseCommand {
             // Import each XML file
             foreach ($content_files as $file) {
                 WP_CLI::line('Importing: ' . basename($file));
-                $import_result = $this->exec('lando wp import ' . escapeshellarg($this->project_relative_path($file)) . $authors, false);
+                $import_result = $this->exec('camp wp import ' . escapeshellarg($this->project_relative_path($file)) . $authors, false);
                 if ($import_result->return_code !== 0) {
                     WP_CLI::warning('Failed to import ' . basename($file));
                 } else {
@@ -702,8 +667,8 @@ class SetupBnProjectCommand extends BaseCommand {
             }
             
             // Only needed for the import.
-            $this->exec('lando wp plugin deactivate wordpress-importer', false);
-            $this->exec('lando wp plugin delete wordpress-importer', false);
+            $this->exec('camp wp plugin deactivate wordpress-importer', false);
+            $this->exec('camp wp plugin delete wordpress-importer', false);
             
             // Core creates this draft on install, with the site's own URL in it:
             // publish it under the compliance hero, its text inside a section.
@@ -711,7 +676,7 @@ class SetupBnProjectCommand extends BaseCommand {
             if ($privacy_id > 0) {
                 // As the admin: without a user, saving filters the block markup.
                 $as_admin = $username !== '' ? ' --user=' . escapeshellarg($username) : '';
-                $this->exec('lando wp eval ' . escapeshellarg(self::privacy_policy_php($privacy_id)) . $as_admin, false);
+                $this->exec('camp wp eval ' . escapeshellarg(self::privacy_policy_php($privacy_id)) . $as_admin, false);
             }
         } elseif (!$skip_content) {
             WP_CLI::line('No content files found in setup/data/content/');
@@ -738,7 +703,7 @@ class SetupBnProjectCommand extends BaseCommand {
                 
                 foreach ($media_files as $file) {
                     // As the admin: JSON (Lottie) uploads are allowed only for a user who can manage options.
-                    $media_result = $this->exec('lando wp media import ' . escapeshellarg($this->project_relative_path($file)) . ' --porcelain' . ($username !== '' ? ' --user=' . escapeshellarg($username) : ''), false);
+                    $media_result = $this->exec('camp wp media import ' . escapeshellarg($this->project_relative_path($file)) . ' --porcelain' . ($username !== '' ? ' --user=' . escapeshellarg($username) : ''), false);
                     if ($media_result->return_code !== 0) {
                         WP_CLI::warning('Failed to import media ' . basename($file));
                     } else {
@@ -760,19 +725,19 @@ class SetupBnProjectCommand extends BaseCommand {
                 
                 // Set site logo and icon
                 if ($logo_id) {
-                    $this->exec("lando wp option update site_logo {$logo_id}", false);
+                    $this->exec("camp wp option update site_logo {$logo_id}", false);
                     WP_CLI::success('Set site logo');
                 }
                 
                 if ($icon_id) {
-                    $this->exec("lando wp option update site_icon {$icon_id}", false);
+                    $this->exec("camp wp option update site_icon {$icon_id}", false);
                     WP_CLI::success('Set site icon');
                 }
                 
                 $this->apply_featured_images();
                 
                 // Images inside blocks: {{image:<slug>}} placeholders become URLs.
-                $this->exec('lando wp eval ' . escapeshellarg(self::image_tokens_php()), false);
+                $this->exec('camp wp eval ' . escapeshellarg(self::image_tokens_php()), false);
             }
         }
     }
@@ -802,7 +767,7 @@ class SetupBnProjectCommand extends BaseCommand {
     }
 
     /**
-     * One `lando wp option update` per option, the value passed as JSON so
+     * One `camp wp option update` per option, the value passed as JSON so
      * arrays and numbers keep their type.
      *
      * @param array<string, mixed> $options Resolved options.
@@ -812,7 +777,7 @@ class SetupBnProjectCommand extends BaseCommand {
         $commands = [];
 
         foreach ($options as $name => $value) {
-            $commands[(string) $name] = 'lando wp option update ' . escapeshellarg((string) $name) . ' '
+            $commands[(string) $name] = 'camp wp option update ' . escapeshellarg((string) $name) . ' '
                 . escapeshellarg((string) json_encode($value, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE)) . ' --format=json';
         }
 
@@ -829,7 +794,7 @@ class SetupBnProjectCommand extends BaseCommand {
             $attachment_id = $this->post_id_by_slug('attachment', $entry['attachment'], 'inherit');
             
             if ($post_id > 0 && $attachment_id > 0) {
-                $this->exec("lando wp post meta update {$post_id} _thumbnail_id {$attachment_id}", false);
+                $this->exec("camp wp post meta update {$post_id} _thumbnail_id {$attachment_id}", false);
                 WP_CLI::success("Set the featured image of {$entry['slug']}");
             }
         }
@@ -910,7 +875,7 @@ PHP;
      */
     private function post_id_by_slug($post_type, $slug, $statuses = 'publish,draft,private,pending') {
         $result = $this->exec(sprintf(
-            'lando wp post list --post_type=%s --name=%s --post_status=%s --field=ID --posts_per_page=1',
+            'camp wp post list --post_type=%s --name=%s --post_status=%s --field=ID --posts_per_page=1',
             escapeshellarg($post_type),
             escapeshellarg($slug),
             escapeshellarg($statuses)
@@ -924,7 +889,7 @@ PHP;
      */
     private function setup_pages() {
         WP_CLI::line('Checking for home and blog pages...');
-        $pages_result = $this->exec('lando wp post list --post_type=page --format=json', false);
+        $pages_result = $this->exec('camp wp post list --post_type=page --format=json', false);
         
         if ($pages_result->return_code === 0) {
             $pages = json_decode($pages_result->stdout, true);
@@ -948,13 +913,13 @@ PHP;
                 WP_CLI::line('Configuring page settings...');
                 
                 if ($home_id && $blog_id) {
-                    $this->exec("lando wp option update page_for_posts {$blog_id}", false);
-                    $this->exec("lando wp option update page_on_front {$home_id}", false);
-                    $this->exec("lando wp option update show_on_front page", false);
+                    $this->exec("camp wp option update page_for_posts {$blog_id}", false);
+                    $this->exec("camp wp option update page_on_front {$home_id}", false);
+                    $this->exec("camp wp option update show_on_front page", false);
                     WP_CLI::success("Set home page (ID: {$home_id}) and blog page (ID: {$blog_id})");
                 } elseif ($home_id) {
-                    $this->exec("lando wp option update page_on_front {$home_id}", false);
-                    $this->exec("lando wp option update show_on_front page", false);
+                    $this->exec("camp wp option update page_on_front {$home_id}", false);
+                    $this->exec("camp wp option update show_on_front page", false);
                     WP_CLI::success("Set home page (ID: {$home_id})");
                 }
             }
@@ -968,9 +933,9 @@ PHP;
         WP_CLI::line('Cleaning default content...');
         
         // Delete default posts and pages
-        $this->exec('lando wp post delete 1 --force', false); // Hello World post
-        $this->exec('lando wp post delete 2 --force', false); // Sample Page
-        $this->exec('lando wp comment delete 1 --force', false); // Default comment
+        $this->exec('camp wp post delete 1 --force', false); // Hello World post
+        $this->exec('camp wp post delete 2 --force', false); // Sample Page
+        $this->exec('camp wp comment delete 1 --force', false); // Default comment
     }
     
     /**
@@ -1074,7 +1039,7 @@ PHP;
     }
     
     /**
-     * Path relative to the project root, for commands that run inside Lando.
+     * Path relative to the project root, for commands that run in the camp container.
      *
      * The container mounts the project at /app and starts there, so a host
      * path (/Users/...) doesn't exist inside it; a relative path does.
@@ -1089,17 +1054,17 @@ PHP;
     }
     
     /**
-     * Project name (theme folder) from .lando.yml.
+     * Project name (theme folder): the camp site name in compose.yaml.
      *
      * @return string
      */
     private function get_project_name() {
-        $lando_config_path = getcwd() . '/.lando.yml';
+        $compose_path = getcwd() . '/compose.yaml';
         
-        if (file_exists($lando_config_path)) {
-            $lando_config = (string) file_get_contents($lando_config_path);
+        if (file_exists($compose_path)) {
+            $compose = (string) file_get_contents($compose_path);
             // The value only: stop at whitespace or a trailing "# comment".
-            if (preg_match('/^name:\s*([^\s#]+)/m', $lando_config, $matches)) {
+            if (preg_match('/^name:\s*([^\s#]+)/m', $compose, $matches)) {
                 return $matches[1];
             }
         }
@@ -1134,9 +1099,9 @@ PHP;
      */
     private function install_shared_theme($package) {
         WP_CLI::line("Installing shared theme {$package}...");
-        $this->exec('lando composer require ' . escapeshellarg($package . ':*') . ' --no-interaction');
+        $this->exec('camp composer require ' . escapeshellarg($package . ':*') . ' --no-interaction');
         
-        $result = $this->exec('lando composer show ' . escapeshellarg($package) . ' --path', false);
+        $result = $this->exec('camp composer show ' . escapeshellarg($package) . ' --path', false);
         $this->theme_slug = $this->theme_slug_from_show_path((string) $result->stdout);
         
         if ($this->theme_slug === null) {
@@ -1209,7 +1174,7 @@ PHP;
         $this->add_theme_to_workspaces($project_name);
         
         WP_CLI::line('Installing theme Composer dependencies...');
-        $result = $this->exec('lando composer install --working-dir=' . escapeshellarg('wp-content/themes/' . $project_name), false);
+        $result = $this->exec('camp composer install --working-dir=' . escapeshellarg('wp-content/themes/' . $project_name), false);
         if ($result->return_code !== 0) {
             WP_CLI::warning("Theme Composer install failed. Run it in wp-content/themes/{$project_name} manually.");
         }
@@ -1286,7 +1251,7 @@ PHP;
                     
                     // Run npm install to setup the workspace
                     WP_CLI::line('Running npm install to setup workspace...');
-                    $npm_result = $this->exec('lando npm install', false);
+                    $npm_result = $this->exec('npm install', false);
                     
                     if ($npm_result->return_code === 0) {
                         WP_CLI::success('Theme workspace setup complete');

@@ -685,7 +685,7 @@ Based on common use cases, recommended implementation order:
 - Include progress bars for long-running operations
 - Add `--format=json` for scripting integration
 - Consider adding hooks for extensibility
-- Ensure all commands work within Lando environment
+- Ensure all commands work on a camp site (`camp wp …`)
 - Commands should be composable (output of one can be input to another)
 - Include `--quiet` and `--verbose` modes
 - Support for `.builtnorthrc` configuration files

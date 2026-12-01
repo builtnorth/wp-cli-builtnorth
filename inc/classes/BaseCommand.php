@@ -89,8 +89,8 @@ abstract class BaseCommand {
      *
      * WP_CLI::launch() hands child processes PHP's $_ENV, which is empty under
      * the default variables_order (GPCS). The shell then falls back to its own
-     * minimal PATH and can't find lando, gh, composer or npm installed in
-     * Homebrew or ~/.lando/bin. Without HOME, tools write their state relative
+     * minimal PATH and can't find camp, gh, composer or npm installed in
+     * Homebrew or ~/.local/bin. Without HOME, tools write their state relative
      * to the project folder instead (gh left .local/state/gh/device-id in new
      * projects). getenv() still sees the real values.
      *
@@ -109,7 +109,28 @@ abstract class BaseCommand {
 
         return $prefix . $command;
     }
-    
+
+    /**
+     * The site's URL from camp's .env in the current folder: https://SITE_HOST,
+     * or http:// when SITE_HTTPS=off (camp without OrbStack: localhost:<port>).
+     *
+     * @return string
+     */
+    protected function site_url() {
+        $env_path = getcwd() . '/.env';
+        $env      = file_exists($env_path) ? (string) file_get_contents($env_path) : '';
+        $value    = static function ($key) use ($env) {
+            return preg_match('/^' . $key . '=["\']?([^"\'\s]*)/m', $env, $m) ? $m[1] : '';
+        };
+
+        $host = $value('SITE_HOST');
+        if ($host === '') {
+            WP_CLI::error('No SITE_HOST in .env: camp didn\'t set up this site.');
+        }
+
+        return ($value('SITE_HTTPS') === 'off' ? 'http' : 'https') . '://' . $host;
+    }
+
     /**
      * Check if a file exists in current or parent directory
      * 

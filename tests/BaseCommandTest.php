@@ -80,10 +80,10 @@ final class BaseCommandTest extends CliTestCase
 	public function test_find_file_falls_back_to_parent_directory(): void
 	{
 		mkdir($this->tmp->path('project'));
-		file_put_contents($this->tmp->path('.lando.example.yml'), 'parent');
+		file_put_contents($this->tmp->path('.shared.example.txt'), 'parent');
 		chdir($this->tmp->path('project'));
 
-		$this->assertSame($this->tmp->path('.lando.example.yml'), $this->invoke($this->command(), 'find_file', ['.lando.example.yml']));
+		$this->assertSame($this->tmp->path('.shared.example.txt'), $this->invoke($this->command(), 'find_file', ['.shared.example.txt']));
 	}
 
 	public function test_find_file_returns_false_when_missing_everywhere(): void
@@ -101,11 +101,11 @@ final class BaseCommandTest extends CliTestCase
 	public function test_copy_template_applies_every_replacement(): void
 	{
 		chdir($this->tmp->path());
-		file_put_contents('.env.example', "DB=project-name\nURL=https://project-name.lndo.site\nKEEP=1\n");
+		file_put_contents('.env.example', "DB=project-name\nURL=https://project-name.example.test\nKEEP=1\n");
 
 		$this->invoke($this->command(), 'copy_template', ['.env.example', '.env', ['project-name' => 'acme', 'KEEP' => 'KEPT']]);
 
-		$this->assertSame("DB=acme\nURL=https://acme.lndo.site\nKEPT=1\n", file_get_contents($this->tmp->path('.env')));
+		$this->assertSame("DB=acme\nURL=https://acme.example.test\nKEPT=1\n", file_get_contents($this->tmp->path('.env')));
 		$this->assertStringContainsString('Success: Created .env', $this->logger->stdout);
 	}
 
@@ -168,6 +168,52 @@ final class BaseCommandTest extends CliTestCase
 	}
 
 	// ---------------------------------------------------------------------
+	// site_url
+	// ---------------------------------------------------------------------
+
+	/**
+	 * @return array<string, array{string, string}>
+	 */
+	public static function camp_env_files(): array
+	{
+		return [
+			'https by default' => ["SITE_NAME=acme\nSITE_HOST=acme.orb.local\n", 'https://acme.orb.local'],
+			'SITE_HTTPS=off'   => ["SITE_HOST=localhost:8080\nSITE_HTTPS=off\n", 'http://localhost:8080'],
+			'quoted values'    => ["SITE_HOST=\"acme.orb.local\"\nSITE_HTTPS='off'\n", 'http://acme.orb.local'],
+		];
+	}
+
+	/**
+	 * The URL WordPress is installed under comes from camp's .env.
+	 *
+	 * @dataProvider camp_env_files
+	 */
+	public function test_site_url_reads_camps_env(string $env, string $expected): void
+	{
+		file_put_contents($this->tmp->path('.env'), $env);
+		chdir($this->tmp->path());
+
+		$this->assertSame($expected, $this->invoke($this->command(), 'site_url'));
+	}
+
+	/**
+	 * Without a host there is no URL to install WordPress under: stop rather
+	 * than install with "https://".
+	 */
+	public function test_site_url_errors_without_site_host(): void
+	{
+		file_put_contents($this->tmp->path('.env'), "SITE_NAME=acme\nSITE_HOST=\n");
+		chdir($this->tmp->path());
+
+		$this->expectException(ExitException::class);
+		try {
+			$this->invoke($this->command(), 'site_url');
+		} finally {
+			$this->assertStringContainsString('No SITE_HOST in .env', $this->logger->stderr);
+		}
+	}
+
+	// ---------------------------------------------------------------------
 	// redact_secrets
 	// ---------------------------------------------------------------------
 
@@ -179,8 +225,8 @@ final class BaseCommandTest extends CliTestCase
 	public function test_redact_secrets_hides_every_password_value(): void
 	{
 		$quoted = sprintf(
-			'lando wp core install --url=%s --admin_user=%s --admin_password=%s --admin_email=%s --skip-email',
-			escapeshellarg('https://acme.lndo.site'),
+			'camp wp core install --url=%s --admin_user=%s --admin_password=%s --admin_email=%s --skip-email',
+			escapeshellarg('https://acme.orb.local'),
 			escapeshellarg('admin'),
 			escapeshellarg("it's a secret"),
 			escapeshellarg('admin@example.com')
@@ -189,7 +235,7 @@ final class BaseCommandTest extends CliTestCase
 		$shown = $this->invoke($this->command(), 'redact_secrets', [$quoted]);
 
 		$this->assertSame(
-			"lando wp core install --url='https://acme.lndo.site' --admin_user='admin' --admin_password=*** --admin_email='admin@example.com' --skip-email",
+			"camp wp core install --url='https://acme.orb.local' --admin_user='admin' --admin_password=*** --admin_email='admin@example.com' --skip-email",
 			$shown
 		);
 

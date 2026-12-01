@@ -67,9 +67,7 @@ class SetupCommand extends BaseCommand {
         $email = $assoc_args['email'] ?? WP_CLI::error('Missing --email parameter');
         $password = $assoc_args['password'] ?? WP_CLI::error('Missing --password parameter');
         
-        // Sanitize project name
-        $sitename = strtolower(str_replace(' ', '-', $name));
-        $url = "https://{$sitename}.lndo.site";
+        $url = $this->site_url();
         
         // Step 1: Install WordPress
         WP_CLI::line('Installing WordPress...');
@@ -82,7 +80,7 @@ class SetupCommand extends BaseCommand {
         $this->wait_for_db();
         
         // Check if WordPress is already installed
-        $result = $this->exec('lando wp core is-installed', false);
+        $result = $this->exec('camp wp core is-installed', false);
         if ($result->return_code === 0) {
             WP_CLI::warning('WordPress appears to be already installed.');
             WP_CLI::line('');
@@ -97,21 +95,21 @@ class SetupCommand extends BaseCommand {
             }
             
             WP_CLI::line('Resetting database...');
-            $reset_result = $this->exec('lando wp db reset --yes');
+            $reset_result = $this->exec('camp wp db reset --yes');
             if ($reset_result->return_code !== 0) {
                 WP_CLI::error('Failed to reset database');
             }
         } else {
             // WordPress not installed, ensure database exists
             WP_CLI::line('Ensuring database exists...');
-            $db_result = $this->exec('lando wp db create', false);
+            $db_result = $this->exec('camp wp db create', false);
             if ($db_result->return_code === 0) {
                 WP_CLI::success('Database created successfully');
             } else {
                 // Check if it's just because database already exists
-                // `wp db query`, not `wp db check`: mysqlcheck in Lando's PHP 8.4 image is
+                // `wp db query`, not `wp db check`: mysqlcheck in some PHP images is
                 // MariaDB's and fails TLS verification against MySQL.
-                $check_result = $this->exec('lando wp db query "SELECT 1"', false);
+                $check_result = $this->exec('camp wp db query "SELECT 1"', false);
                 if ($check_result->return_code === 0) {
                     WP_CLI::line('Database already exists and is accessible');
                 } else {
@@ -123,7 +121,7 @@ class SetupCommand extends BaseCommand {
         // Every value is shell-escaped: a "$" or quote in a password or site
         // name would otherwise be expanded or break the command.
         $install_cmd = sprintf(
-            'lando wp core install --url=%s --title=%s --admin_user=%s --admin_password=%s --admin_email=%s --skip-email',
+            'camp wp core install --url=%s --title=%s --admin_user=%s --admin_password=%s --admin_email=%s --skip-email',
             escapeshellarg($url),
             escapeshellarg($name),
             escapeshellarg($username),
@@ -131,7 +129,7 @@ class SetupCommand extends BaseCommand {
             escapeshellarg($email)
         );
         
-        WP_CLI::line('Running: lando wp core install (admin password hidden)');
+        WP_CLI::line('Running: camp wp core install (admin password hidden)');
         
         // Use exec to capture output
         $result = $this->exec($install_cmd);
@@ -142,7 +140,7 @@ class SetupCommand extends BaseCommand {
         
         // Verify installation
         WP_CLI::line('Verifying installation...');
-        $verify_result = $this->exec('lando wp core is-installed', false);
+        $verify_result = $this->exec('camp wp core is-installed', false);
         if ($verify_result->return_code === 0) {
             WP_CLI::success('WordPress is installed');
         } else {
@@ -176,7 +174,7 @@ class SetupCommand extends BaseCommand {
         WP_CLI::line('');
         
         // Final verification
-        $final_check = $this->exec('lando wp core is-installed', false);
+        $final_check = $this->exec('camp wp core is-installed', false);
         if ($final_check->return_code === 0) {
             WP_CLI::success('WordPress installation verified!');
             WP_CLI::line('');
@@ -200,7 +198,7 @@ class SetupCommand extends BaseCommand {
         WP_CLI::line('Waiting for database to be ready...');
         
         while ($attempt < $max_attempts) {
-            $result = $this->exec('lando wp db query "SELECT 1"', false);
+            $result = $this->exec('camp wp db query "SELECT 1"', false);
             
             if ($result->return_code === 0) {
                 WP_CLI::success('Database is ready');
@@ -290,7 +288,7 @@ class SetupCommand extends BaseCommand {
             $theme_installed = false;
             
             foreach ($themes_to_try as $theme) {
-                $theme_result = $this->exec('lando wp theme install ' . escapeshellarg($theme) . ' --activate', false);
+                $theme_result = $this->exec('camp wp theme install ' . escapeshellarg($theme) . ' --activate', false);
                 if ($theme_result->return_code === 0) {
                     WP_CLI::success("Theme $theme installed and activated");
                     $theme_installed = true;
@@ -307,7 +305,7 @@ class SetupCommand extends BaseCommand {
             // Activate the first available theme
             if ($theme_count > 0) {
                 $first_theme = basename($available_themes[0]);
-                $activate_result = $this->exec('lando wp theme activate ' . escapeshellarg($first_theme), false);
+                $activate_result = $this->exec('camp wp theme activate ' . escapeshellarg($first_theme), false);
                 
                 if ($activate_result->return_code === 0) {
                     WP_CLI::success("Activated theme: {$first_theme}");
@@ -322,7 +320,7 @@ class SetupCommand extends BaseCommand {
      * Activate all plugins
      */
     private function activate_plugins() {
-        $plugin_count_result = $this->exec('lando wp plugin list --format=count', false);
+        $plugin_count_result = $this->exec('camp wp plugin list --format=count', false);
         $plugin_count = 0;
         if ($plugin_count_result->return_code === 0 && !empty($plugin_count_result->stdout)) {
             $plugin_count = intval(trim($plugin_count_result->stdout));
@@ -330,7 +328,7 @@ class SetupCommand extends BaseCommand {
         
         if ($plugin_count > 0) {
             WP_CLI::line('Activating plugins...');
-            $activate_result = $this->exec('lando wp plugin activate --all', false);
+            $activate_result = $this->exec('camp wp plugin activate --all', false);
             if ($activate_result->return_code !== 0) {
                 WP_CLI::warning('Some plugins may not have activated');
             }
@@ -345,10 +343,10 @@ class SetupCommand extends BaseCommand {
     private function configure_settings() {
         WP_CLI::line('Configuring settings...');
         
-        $this->exec('lando wp option update timezone_string "America/New_York"', false);
-        $this->exec('lando wp option update uploads_use_yearmonth_folders "0"', false);
-        $this->exec('lando wp rewrite structure "/%postname%/"', false);
-        $this->exec('lando wp rewrite flush', false);
+        $this->exec('camp wp option update timezone_string "America/New_York"', false);
+        $this->exec('camp wp option update uploads_use_yearmonth_folders "0"', false);
+        $this->exec('camp wp rewrite structure "/%postname%/"', false);
+        $this->exec('camp wp rewrite flush', false);
     }
     
     /**
@@ -367,21 +365,21 @@ class SetupCommand extends BaseCommand {
             WP_CLI::line('Found ' . count($content_files) . ' content file(s) to import...');
             
             // Ensure importer is installed
-            $importer_check = $this->exec('lando wp plugin is-installed wordpress-importer', false);
+            $importer_check = $this->exec('camp wp plugin is-installed wordpress-importer', false);
             if ($importer_check->return_code !== 0) {
-                $install_result = $this->exec('lando wp plugin install wordpress-importer --activate', false);
+                $install_result = $this->exec('camp wp plugin install wordpress-importer --activate', false);
                 if ($install_result->return_code !== 0) {
                     WP_CLI::warning('Failed to install importer. Skipping content import');
                     return;
                 }
             } else {
-                $this->exec('lando wp plugin activate wordpress-importer', false);
+                $this->exec('camp wp plugin activate wordpress-importer', false);
             }
             
             // Import each XML file
             foreach ($content_files as $file) {
                 WP_CLI::line('Importing: ' . basename($file));
-                $import_result = $this->exec('lando wp import ' . escapeshellarg($file) . ' --authors=create', false);
+                $import_result = $this->exec('camp wp import ' . escapeshellarg($file) . ' --authors=create', false);
                 if ($import_result->return_code !== 0) {
                     WP_CLI::warning('Failed to import ' . basename($file));
                 } else {
@@ -391,9 +389,9 @@ class SetupCommand extends BaseCommand {
             
             // Clean default content
             WP_CLI::line('Cleaning default content...');
-            $this->exec('lando wp post delete 1 --force', false); // Hello World
-            $this->exec('lando wp post delete 2 --force', false); // Sample Page
-            $this->exec('lando wp comment delete 1 --force', false); // Default comment
+            $this->exec('camp wp post delete 1 --force', false); // Hello World
+            $this->exec('camp wp post delete 2 --force', false); // Sample Page
+            $this->exec('camp wp comment delete 1 --force', false); // Default comment
         } else {
             WP_CLI::line('No content files found in setup/data/content/');
         }
@@ -420,7 +418,7 @@ class SetupCommand extends BaseCommand {
                 WP_CLI::line('Importing ' . count($media_files) . ' media file(s)...');
                 
                 foreach ($media_files as $file) {
-                    $media_result = $this->exec('lando wp media import ' . escapeshellarg($file) . ' --porcelain', false);
+                    $media_result = $this->exec('camp wp media import ' . escapeshellarg($file) . ' --porcelain', false);
                     if ($media_result->return_code !== 0) {
                         WP_CLI::warning('Failed to import media ' . basename($file));
                     } else {
@@ -442,12 +440,12 @@ class SetupCommand extends BaseCommand {
                 
                 // Set site logo and icon
                 if ($logo_id) {
-                    $this->exec("lando wp option update site_logo {$logo_id}", false);
+                    $this->exec("camp wp option update site_logo {$logo_id}", false);
                     WP_CLI::success('Set site logo');
                 }
                 
                 if ($icon_id) {
-                    $this->exec("lando wp option update site_icon {$icon_id}", false);
+                    $this->exec("camp wp option update site_icon {$icon_id}", false);
                     WP_CLI::success('Set site icon');
                 }
             }
@@ -461,7 +459,7 @@ class SetupCommand extends BaseCommand {
      */
     private function setup_pages() {
         WP_CLI::line('Checking for home and blog pages...');
-        $pages_result = $this->exec('lando wp post list --post_type=page --format=json', false);
+        $pages_result = $this->exec('camp wp post list --post_type=page --format=json', false);
         
         if ($pages_result->return_code === 0) {
             $pages = json_decode($pages_result->stdout, true);
@@ -485,13 +483,13 @@ class SetupCommand extends BaseCommand {
                 WP_CLI::line('Configuring page settings...');
                 
                 if ($home_id && $blog_id) {
-                    $this->exec("lando wp option update page_for_posts {$blog_id}", false);
-                    $this->exec("lando wp option update page_on_front {$home_id}", false);
-                    $this->exec("lando wp option update show_on_front page", false);
+                    $this->exec("camp wp option update page_for_posts {$blog_id}", false);
+                    $this->exec("camp wp option update page_on_front {$home_id}", false);
+                    $this->exec("camp wp option update show_on_front page", false);
                     WP_CLI::success("Set home page (ID: {$home_id}) and blog page (ID: {$blog_id})");
                 } elseif ($home_id) {
-                    $this->exec("lando wp option update page_on_front {$home_id}", false);
-                    $this->exec("lando wp option update show_on_front page", false);
+                    $this->exec("camp wp option update page_on_front {$home_id}", false);
+                    $this->exec("camp wp option update show_on_front page", false);
                     WP_CLI::success("Set home page (ID: {$home_id})");
                 }
             }
